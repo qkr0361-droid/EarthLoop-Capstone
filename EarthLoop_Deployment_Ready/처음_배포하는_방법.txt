@@ -1,0 +1,15 @@
+[EarthLoop 공유 링크 만들기]
+
+1) ZIP 압축을 풉니다.
+2) https://github.com 에 회원가입 또는 로그인합니다.
+3) 오른쪽 위 + → New repository → Repository name: earthloop-capstone → Create repository.
+4) Add file → Upload files에서 압축해제 폴더 안의 app.py, engine.py, requirements.txt, README.md와 demo, tests 폴더의 내용물을 저장소 구조에 맞게 올립니다.
+   주의: ZIP 한 개만 올리지 말고 그 안의 코드와 예제 폴더를 올리세요. 개인 파일·API 키는 업로드 금지.
+5) https://share.streamlit.io 에서 GitHub로 로그인합니다.
+6) Create app → Yup, I have an app → repository 선택 → branch main → main file path app.py.
+7) Advanced settings → Python 3.12 → Deploy.
+8) 새로 생긴 https://...streamlit.app 링크를 팀원에게 공유합니다.
+
+공개 저장소의 코드는 모두가 볼 수 있습니다. 앱도 링크가 알려지면 접속할 수 있습니다. 실측 스캔과 민감자료는 GitHub에 넣지 마세요.
+
+오류가 나면 Streamlit Cloud의 Manage app → Logs 또는 배포 화면의 오류 로그를 복사해 확인하세요.

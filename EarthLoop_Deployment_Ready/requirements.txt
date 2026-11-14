@@ -1,0 +1,8 @@
+# Streamlit Community Cloud: choose Python 3.12 in Advanced settings.
+streamlit>=1.44,<2
+numpy>=1.26,<3
+pandas>=2.2,<3
+scipy>=1.13,<2
+plotly>=5.20,<7
+trimesh>=4.6,<6
+openai>=1.50,<3
