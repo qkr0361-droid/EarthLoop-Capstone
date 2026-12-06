@@ -4,6 +4,7 @@ Run: python -m streamlit run app.py
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 from dataclasses import asdict
 import math
@@ -18,6 +19,9 @@ from engine import (
     heightmap, make_grid, material_balance, plan_remaining, recommend_text, report_json,
     transform_scan, valid_bounds, volumes_delta, zone_actions, plan_box_transfers,
 )
+
+from standard_cost import CUT, FILL, SOIL, ROAD, haul
+from integrated_plan import calculate_plan
 
 HERE = Path(__file__).resolve().parent
 st.set_page_config(page_title="MCJ EarthLoop", layout="wide")
@@ -207,15 +211,140 @@ with view_input:
 
 with view_transport:
     st.subheader("토사 운반 및 비용 계획")
-    with st.expander("비용·토질 조건 설정"):
-        st.caption("초기 단가는 예시입니다. 현장 견적과 토량변화율을 확인해 수정하세요.")
-        excavation = st.number_input("절토 작업 (원/원지반m³)", min_value=0, value=5000, step=1000)
-        placement = st.number_input("성토·다짐 (원/다짐m³)", min_value=0, value=3500, step=500)
-        internal_haul = st.number_input("현장 내부 운반 (원/다짐m³)", min_value=0, value=3500, step=500)
-        import_fill = st.number_input("외부 반입 (원/다짐m³)", min_value=0, value=20000, step=1000)
-        export_cut = st.number_input("외부 반출·처리 (원/원지반m³)", min_value=0, value=15000, step=1000)
-        eligible_pct = st.slider("현장 토사 재사용 가능 비율(%)", 0, 100, 90, 5)
-        yield_ratio = st.number_input("원지반 1m³당 다짐 체적(m³)", min_value=0.1, max_value=2.0, value=0.85, step=0.05, format="%.2f")
+    st.caption("굴착기·로더 상차 → 덤프트럭 기계 운반 | 현장 내부 재사용 우선 → 부족토 반입 / 잔여토 반출")
+    plan_mode=st.radio("계획 대상",["A·B·C 현장 계획", "3D 스캔 목표 지형 계획"],horizontal=True)
+    scan_mode=plan_mode.startswith("3D")
+    example=st.checkbox("가상 현장 시연값 사용",value=True,key="site_example")
+    if example:
+        st.info("시연용 가상 조건입니다. 장비 경비·토사 가격·밀도·거리 등은 가정값이며 공식 단가나 실측값이 아닙니다.")
+    st.markdown("#### ① 공사 및 운반 조건")
+    setting_mode=st.radio("기준 적용 방식",["기준값 자동 적용","현장 조건에 맞게 직접 설정"],horizontal=True,key="el_mode")
+    custom=setting_mode.startswith("현장")
+    def reset_conditions():
+        # Executed before the following rerun, never mutate an instantiated widget.
+        for k in list(st.session_state):
+            if (k.startswith("el_set_") and not k.startswith(("el_set_qty_","el_set_dist_","el_set_d_in_","el_set_d_buy_","el_set_d_dump_"))) or k.startswith("el_confirm_"):
+                del st.session_state[k]
+    st.button("기준값으로 초기화",on_click=reset_conditions,key="el_reset",help="현재 선택한 공종·토질·차종·도로 기준의 숫자 기본값으로 복구합니다. 입력한 수량·거리는 유지합니다.")
+    st.caption("자동 적용에서는 공종 단가·토량변화율·차량 정격·주행속도·품셈 시간/효율을 불러옵니다. 밀도·재사용률·장비 경비·수량·거리 등 현장별 입력은 두 모드 모두 수정할 수 있습니다. 직접 설정에서는 모든 계산 입력값을 수정할 수 있습니다. 선택 조건을 바꾸면 해당 기준값을 다시 불러옵니다.")
+    audit=[]
+    def field(box,name,ident,default,*,source="시연용 가정값 / 현장 확인 필요",locked=False,context="",lo=0.,hi=1e9,step=1.,fmt="%.2f"):
+        default=float(default)
+        editable=custom or not locked
+        key=f"el_set_{ident}_{context}_{'custom' if custom and locked else 'auto'}"
+        value=box.number_input(name,min_value=float(lo),max_value=float(hi),value=default,step=float(step),format=fmt,key=key,disabled=not editable)
+        value=float(value) if editable else default
+        changed=not math.isclose(value,default,rel_tol=1e-10,abs_tol=1e-10)
+        audit.append(dict(항목=name,기준값=default,적용값=value,출처="사용자 입력값" if changed else source,기준_출처=source,변경=changed))
+        if changed:box.caption(f"수정됨 · 기준 {default:g} → 적용 {value:g}")
+        return value
+    market="2026 하반기 표준시장단가"
+    manual="2026 표준품셈"
+    assumed="시연용 가정값 / 현장 확인 필요"
+    a,b=st.columns(2)
+    cut_choice=a.selectbox("절토 공종 · 공사 규모",list(CUT))
+    fill_choice=b.selectbox("성토 공종 · 다짐 조건",list(FILL))
+    cut_ref,cut_code=CUT[cut_choice]; fill_ref,fill_code=FILL[fill_choice]
+    excavation=field(a,"절토 단가 (원/원지반m³)","cutrate",cut_ref,source=f"{market} {cut_code}",locked=True,context=cut_code,step=100.,fmt="%.2f")
+    placement=field(b,"성토·다짐 단가 (원/다짐m³)","fillrate",fill_ref,source=f"{market} {fill_code}",locked=True,context=fill_code,step=100.,fmt="%.2f")
+    st.caption(f"공식 참조: {cut_code} {cut_ref:,}원/원지반m³ · {fill_code} {fill_ref:,}원/다짐m³. 적용 조건 및 중복 계상 여부 확인 필요.")
+    a,b,c=st.columns(3)
+    soil=a.selectbox("토질 (토량변화율)",list(SOIL))
+    truck_specs={5.:3.,8.:5.,15.:10.,20.:12.,24.:15.,25.:16.,32.:20.}
+    truck_choice=b.selectbox("덤프트럭 종류",list(truck_specs)+(["기타 규격"] if custom else []),index=2,format_func=lambda x:f"{x:g}톤" if isinstance(x,(int,float)) else x)
+    rated=15. if truck_choice=="기타 규격" else truck_choice
+    truck_context=str(truck_choice)
+    eligible_pct=field(c,"재사용 가능 비율(%)","reuse",90,hi=100.,step=1.)
+    l0,l1,c0,c1=SOIL[soil]
+    a,b=st.columns(2)
+    road=a.selectbox("내부 도로 조건",list(ROAD),index=2)
+    ext_road=b.selectbox("외부 도로 조건",list(ROAD),index=5)
+    with st.expander("토질·적재·장비경비 상세 설정",expanded=custom or not example):
+        st.caption("L·C는 표준품셈 범위의 중간값입니다. 토질시험 결과를 우선 적용하며, 공종과 토질의 적합성을 확인하세요. 차량 정격과 적재함 기본값은 예시이며 실제 허용 적재량을 우선합니다.")
+        a,b=st.columns(2)
+        L=field(a,"흐트러진 체적 L","L",round((l0+l1)/2,3),source=f"{manual} 공통 8~9쪽 범위 중간값",locked=True,context=soil,lo=.1,hi=3.,step=.005,fmt="%.3f")
+        yield_ratio=field(b,"다짐 체적 C","C",round((c0+c1)/2,3),source=f"{manual} 공통 8~9쪽 범위 중간값",locked=True,context=soil,lo=.1,hi=3.,step=.005,fmt="%.3f")
+        a,b,c=st.columns(3)
+        density=field(a,"원지반 습윤밀도(t/m³)","density",1.7,lo=.1,hi=10.,step=.1)
+        payload=field(b,"차량 허용 적재중량(t)","payload",rated,source="기타 규격 입력용 임시값" if truck_choice=="기타 규격" else "선택 차량 정격 / 실제 허용량 확인",locked=True,context=truck_context,lo=.1,hi=100. if truck_choice=="기타 규격" else rated,step=.5)
+        body=field(c,"차량 적재함 허용체적(m³)","body",truck_specs[rated],context=truck_context,lo=.1,hi=100.,step=.5)
+        if truck_choice=="기타 규격":st.warning("기타 규격은 실제 차량의 허용 적재중량과 적재함 용적을 반드시 입력하세요. 과적을 허용하는 기능이 아닙니다.")
+        a,b=st.columns(2)
+        efficiency=field(a,"덤프트럭 작업효율 E (0~1)","efficiency",.9,source=f"{manual} 공통 180쪽",locked=True,lo=.01,hi=1.,step=.01)
+        utilization=field(b,"실제 적재율 (0~1)","utilization",1.,source="프로그램 가정: 허용 적재량 대비 실제 적재 비율",locked=True,lo=.01,hi=1.,step=.05)
+        st.caption("실제 적재율은 중량·용적 한도 중 작은 값에 곱하는 별도 현장 가정입니다. 품셈의 체적환산계수 f=1/L와 다릅니다.")
+        st.markdown("**주행 속도 (km/h)**")
+        a,b,c,d=st.columns(4)
+        speeds=(field(a,"내부 적재","speed_il",ROAD[road][0],source=f"{manual} 공통 180쪽",locked=True,context=road,lo=.1,hi=120.),field(b,"내부 공차","speed_ie",ROAD[road][1],source=f"{manual} 공통 180쪽",locked=True,context=road,lo=.1,hi=120.))
+        ext_speeds=(field(c,"외부 적재","speed_el",ROAD[ext_road][0],source=f"{manual} 공통 180쪽",locked=True,context=ext_road,lo=.1,hi=120.),field(d,"외부 공차","speed_ee",ROAD[ext_road][1],source=f"{manual} 공통 180쪽",locked=True,context=ext_road,lo=.1,hi=120.))
+        st.markdown("**상차·하차 및 대기 시간**")
+        a,b=st.columns(2)
+        loader_type=a.selectbox("상차 장비",["굴착기","로더","기타 상차 장비"])
+        load_min=field(b,"1회 상차시간(분)","load",4.,context=loader_type,lo=.1,hi=1440.,step=.5)
+        a,b=st.columns(2)
+        unload_group=a.selectbox("하차 토질",["모래·역·호박돌","점질토·점토","기타(직접 입력)"])
+        condition=b.selectbox("하차 작업조건",["양호","보통","불량"],index=1)
+        ci=["양호","보통","불량"].index(condition)
+        unload_default=([.5,.8,1.1] if unload_group=="모래·역·호박돌" else [.6,1.05,1.5] if unload_group=="점질토·점토" else [1.,1.,1.])[ci]
+        a,b=st.columns(2)
+        unload_min=field(a,"하차시간(분)","unload",unload_default,source=assumed if unload_group.startswith("기타") else f"{manual} 공통 181쪽",locked=not unload_group.startswith("기타"),context=f"{unload_group}_{condition}",hi=1440.,step=.05)
+        wait_choice=b.selectbox("적재장 진입 조건",["넓음 (0.15분)","보통 (0.42분)","협소 (0.70분)"],index=1)
+        wait_min=field(b,"적재장 진입 대기(분)","wait",dict(zip(["넓음 (0.15분)","보통 (0.42분)","협소 (0.70분)"],[.15,.42,.70]))[wait_choice],source=f"{manual} 공통 181쪽",locked=True,context=wait_choice,hi=1440.,step=.01)
+        a,b=st.columns(2)
+        cover_choice=a.selectbox("적재함 덮개 방식",["자동","인력","해당 없음 (확인 필요)"])
+        cover_min=field(b,"덮개 설치·해체(분)","cover",{"자동":.5,"인력":3.77,"해당 없음 (확인 필요)":0.}[cover_choice],source=assumed if cover_choice.startswith("해당") else f"{manual} 공통 181쪽",locked=True,context=cover_choice,hi=1440.,step=.05)
+        a,b=st.columns(2)
+        wi=a.checkbox("내부 운반 세륜 필요",value=False)
+        we=b.checkbox("외부 운반 세륜 필요",value=True)
+        wash_internal=field(a,"내부 세륜시간(분)","wash_i",1.5 if wi else 0.,source=f"{manual} 공통 181쪽" if wi else "세륜 없음 가정",locked=True,context=str(wi),hi=1440.,step=.1)
+        wash_external=field(b,"외부 세륜시간(분)","wash_e",1.5 if we else 0.,source=f"{manual} 공통 181쪽" if we else "세륜 없음 가정",locked=True,context=str(we),hi=1440.,step=.1)
+        st.markdown("**장비 경비 및 토사 가격 (현장별 입력)**")
+        st.caption("시간당 경비는 기계손료·운전경비 등을 포함한 확인된 합계액을 입력하세요. 실제 모드에서 0은 미입력 기본값이며 확인 전 총액은 표시하지 않습니다.")
+        a,b=st.columns(2)
+        price_source=assumed if example else "미입력 기본값 / 현장 확인 필요"
+        truck_hour=field(a,"덤프트럭 시간당 경비(원/h)","truck_hour",80000 if example else 0,source=price_source,context=f"{example}_{truck_context}",step=1000.)
+        loader_hour=field(b,"상차 장비 시간당 경비(원/h)","loader_hour",100000 if example else 0,source=price_source,context=f"{example}_{loader_type}",step=1000.)
+        a,b=st.columns(2)
+        purchase=field(a,"토사 구입비(원/원지반m³)","purchase",12000 if example else 0,source=price_source,context=str(example),step=1000.)
+        disposal=field(b,"사토장 처리비(원/원지반m³)","disposal",5000 if example else 0,source=price_source,context=str(example),step=1000.)
+    kw=dict(payload=payload,density=density,L=L,body=body,speeds=speeds,load_min=load_min,unload_min=unload_min,wait_min=wait_min,cover_min=cover_min,wash_min=wash_internal,truck_hour=truck_hour,loader_hour=loader_hour,efficiency=efficiency,utilization=utilization)
+    kw_ext=dict(kw,speeds=ext_speeds,wash_min=wash_external)
+    capacity=haul(0,**kw)
+    st.caption(f"L={L:.3f} · C={yield_ratio:.3f} · 1회 실제 적재 {capacity['loose_per_trip']:.2f}m³(운반 상태), {capacity['bank_per_trip']*density:.2f}t · 내부 {speeds[0]:g}/{speeds[1]:g} km/h · 외부 {ext_speeds[0]:g}/{ext_speeds[1]:g} km/h · E={efficiency:.2f}")
+    st.markdown("#### ② 토량 및 운반거리")
+    if scan_mode:
+        st.caption("02 분석의 현재→목표 절토·성토량을 사용합니다. 스캔 수량 자체는 여기서 변경하지 않으며, 직접 수량을 입력하려면 A·B·C 현장 계획을 선택하세요.")
+        d_in=field(st,"추가 내부 운반 편도(km)","d_in",.2,hi=1000.,step=.1)
+    else:
+        st.caption("구역별 원지반 절토량 및 목표 다짐 성토량을 입력합니다. 스캔에서 구역을 자동 분리하지 않습니다.")
+        zones={}
+        for z,co,fi in [('A',50.,0.),('B',0.,52.5),('C',40.,0.)]:
+            a,b=st.columns(2)
+            zones[z]=(field(a,f"{z} 절토(원지반m³)",f"qty_cut_{z}",co if example else 0.,context=str(example),step=1.),field(b,f"{z} 성토(다짐m³)",f"qty_fill_{z}",fi if example else 0.,context=str(example),step=1.))
+        st.caption("현장 내부 편도거리 (실제 통행 가능한 거리)")
+        dist={pair:field(col,f"{pair[0]} ↔ {pair[1]} (m)",f"dist_{pair}",val,lo=.01,hi=1e6,step=10.) for pair,col,val in zip(('AB','AC','BC'),st.columns(3),(200.,500.,300.))}
+        d_in=0.
+    a,b=st.columns(2)
+    d_buy=field(a,"외부 토취장 편도(km)","d_buy",2.,lo=.01,hi=1000.,step=.1)
+    d_dump=field(b,"외부 사토장 편도(km)","d_dump",1.5,lo=.01,hi=1000.,step=.1)
+    export_surplus=True if scan_mode else st.radio("남는 토사 처리",["외부 사토장 반출","현장 임시 적치(이동·적치비 별도)"],horizontal=True)=="외부 사토장 반출"
+    st.caption("거리 기본값은 가상 조건이며 각 구역에서 외부 토취장·사토장까지 같은 거리로 가정합니다. 반입·반출토도 같은 밀도·환산계수로 가정합니다.")
+    if not example:
+        signature=hashlib.sha256(json.dumps([audit,cut_choice,fill_choice,soil,truck_choice,road,ext_road,loader_type,plan_mode,export_surplus,setting_mode],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
+        confirmed=st.checkbox("실제 현장 조건 및 경비를 확인했습니다 (0원 구입·처리비 포함)",value=False,key=f"el_confirm_{signature}")
+    else:confirmed=True
+    cost_ready=confirmed and truck_hour>0 and loader_hour>0
+    if not cost_ready:st.info("장비 시간당 경비와 현장 조건을 확인하면 운반 비용 및 총액을 표시합니다. 조건 변경 시 실제 모드 확인을 다시 해야 합니다.")
+    changed_count=sum(item['변경'] for item in audit)
+    st.caption(f"적용 기준: {setting_mode} · 기본값 대비 수정 {changed_count}개")
+    with st.expander("적용 수치 · 출처 · 변경값 확인",expanded=False):
+        st.caption("변경은 현재 기준값과의 차이를 뜻합니다(시간순 편집 이력 아님). 사용자 입력값의 실제 현장 적합성은 별도 검증해야 합니다. 공식 수치와 시연용 가정값을 구분합니다.")
+        st.dataframe(pd.DataFrame(audit),hide_index=True,use_container_width=True)
+        st.download_button("적용 조건 CSV 저장",pd.DataFrame(audit).to_csv(index=False).encode('utf-8-sig'),"earthloop_conditions.csv","text/csv")
+    h_in=haul(d_in,**kw); h_buy=haul(d_buy,**kw_ext); h_dump=haul(d_dump,**kw_ext)
+    internal_haul=h_in['rate']/yield_ratio if d_in>0 else 0.
+    import_fill=(h_buy['rate']+purchase)/yield_ratio; export_cut=h_dump['rate']+disposal
+    cost_meta=dict(source="2026 하반기 표준시장단가 토목18·33; 2026 표준품셈 공통8~9,167,179~181",plan_mode=plan_mode,setting_mode=setting_mode,example=example,cut_code=cut_code,fill_code=fill_code,cut_rate=excavation,fill_rate=placement,soil=soil,truck_choice=truck_choice,truck_rated_t=None if truck_choice=="기타 규격" else rated,loader_type=loader_type,road=road,external_road=ext_road,L=L,C=yield_ratio,eligible_pct=eligible_pct,haul_settings=kw,external_haul_settings=kw_ext,distances_km=[d_in,d_buy,d_dump],purchase=purchase,disposal=disposal,cost_ready=cost_ready,scan_cost_ready=cost_ready and scan_mode,condition_audit=audit,changed_count=changed_count,confirmed=confirmed)
 
 def fmt_volume(v, factor=1.0):
     # Display only; engine calculations stay in SI.
@@ -268,7 +397,7 @@ with view_analysis:
         if remaining is not None:
             actions=zone_actions(after,design,shared,bounds,noise_cm=noise_cm)
             with st.expander("작업 우선 위치 · 상세 좌표"):
-                st.markdown(recommend_text(cost,actions))
+                st.markdown(recommend_text(cost,actions) if (cost_ready and scan_mode) else recommend_text(cost,actions).rsplit("\n",1)[0])
                 if actions:
                     st.dataframe(pd.DataFrame(actions).rename(columns={"action":"작업","x_m":"X(m)","y_m":"Y(m)","height_delta_cm":"높이차(cm)","cell_volume_m3":"셀 체적(m³)"}), use_container_width=True,hide_index=True)
                 st.caption("규칙 기반 추천이며 상위 격자 위치를 보여줍니다. 실제 작업구역 및 안전성은 별도 검토 필요.")
@@ -282,7 +411,7 @@ with view_analysis:
                         client=OpenAI(api_key=api_key,timeout=35.0)
                         summary={"현황":{k:round(v,6) for k,v in changed.items() if k in ("cut_m3","fill_m3")},
                                  "잔여":{k:round(v,6) for k,v in remaining.items() if k in ("cut_m3","fill_m3")},
-                                 "비용":{k:round(v,2) for k,v in cost.items() if isinstance(v,(int,float))},
+                                 "비용":{k:round(v,2) for k,v in cost.items() if isinstance(v,(int,float)) and ((cost_ready and scan_mode) or not k.endswith("_krw"))},
                                  "최대_작업위치":actions[:5],"모형_축척":scale}
                         completion=client.chat.completions.create(model=api_model,
                             messages=[
@@ -301,14 +430,14 @@ with view_analysis:
                 v1,v2,v3=st.columns(3)
                 v1.metric("추가 굴착",fmt_volume(verify_delta['cut_m3']))
                 v2.metric("추가 성토",fmt_volume(verify_delta['fill_m3']))
-                if at_verified is not None:
+                if at_verified is not None and (cost_ready and scan_mode):
                     v3.metric("재측정 후 잔여 작업비",f"{cost_verified['reuse_krw']:,.0f} 원")
                     st.metric("재측정으로 확인된 잔여 예상비의 변화 (기존 - 새 예측)",
                               f"{cost['reuse_krw']-cost_verified['reuse_krw']:,.0f} 원",
                               help="실제 실현 수익이 아니라 잔여 작업량 변화에 따른 예상비 차이입니다. 수행된 작업 비용은 별도 기록해야 합니다.")
                 st.plotly_chart(plot_map(verify_delta["diff"],bounds,"추천 작업 수행 후 재측정 변화"),use_container_width=True)
                 work_spend=st.number_input("추천 작업 수행에 실제 사용한 비용(원, 선택)",min_value=0,value=0,step=1000)
-                if cost is not None and cost_verified is not None:
+                if (cost_ready and scan_mode) and cost is not None and cost_verified is not None:
                     forecast_final=work_spend+cost_verified["reuse_krw"]
                     st.metric("수행비 + 앞으로 남은 예상비",f"{forecast_final:,.0f} 원")
                     st.caption("이 값은 입력된 실제 수행비와 남은 작업의 단순 추정비의 합입니다. 추천하지 않은 대안과의 실제 차익을 의미하지 않습니다.")
@@ -316,116 +445,65 @@ with view_analysis:
             st.download_button("📥 격자별 측정·계획 데이터 CSV",data=grid_export_csv(x,y,before,after,design,verified),
                                file_name="earthloop_grid_result.csv",mime="text/csv")
             meta={"demo":demo,"unit":unit,"axis":vertical,"grid":nx,"noise_cm":noise_cm,
-                  "scale_ratio":scale,"common_coverage":shared_coverage}
-            report_cost = cost if cost is not None else {}
+                  "scale_ratio":scale,"common_coverage":shared_coverage,"cost_basis":cost_meta}
+            report_cost = ({k:v for k,v in cost.items() if (cost_ready and scan_mode) or (not k.endswith("_krw") and k!="assumptions")} if cost is not None else {})
             st.download_button("📥 결과·단가 설정 JSON", data=report_json(report_cost,changed,bounds,meta),
                                file_name="earthloop_report.json",mime="application/json")
 
 
 with view_transport:
-    if result is None or cost is None:
-        st.info("스캔 기반 운반량과 비용을 보려면 최초·현재·목표 지형이 필요합니다. 아래 구역별 운반 계획은 직접 입력할 수 있습니다.")
-    else:
-        st.markdown("#### 목표 지형 기준 예상 운반량")
-        st.caption(f"{'가상 축척 1:'+str(scale)+' 환산값 · 실제 현장 수량 아님' if scale>1 else '스캔 체적 기준 · 실측 검증 전'} / 재사용 가능 비율 {eligible_pct}% / 다짐 환산계수 {yield_ratio:.2f}")
-        a,b,c=st.columns(3)
-        a.metric("현장 재사용 (다짐)",fmt_volume(cost['reused_fill_m3']))
-        b.metric("외부 반입 (다짐)",fmt_volume(cost['imported_fill_m3']))
-        c.metric("외부 반출 (원지반)",fmt_volume(cost['exported_bank_m3']))
-        st.markdown("#### 예상 작업비 비교")
-        a,b,c=st.columns(3)
-        a.metric("전량 외부 처리",f"{cost['no_reuse_krw']:,.0f} 원")
-        b.metric("현장 재사용 우선",f"{cost['reuse_krw']:,.0f} 원")
-        c.metric("예상 비용 차이",f"{cost['estimated_avoidance_krw']:,.0f} 원")
-        st.caption("입력 단가를 적용한 시나리오 비교입니다. 실제 절감액이나 차량 운행 비용은 아닙니다. 토질·다짐·운반거리와 장비 조건 검토 필요.")
-        with st.expander("비용 비교 그래프"):
-            fig=go.Figure(go.Bar(x=["전량 외부 처리", "현장 재사용 우선"],y=[cost['no_reuse_krw'],cost['reuse_krw']], marker_color=["#9aa6b4","#344d65"]))
-            fig.update_layout(height=280,yaxis_title="비용 (원)",margin=dict(l=20,r=20,t=15,b=20))
-            st.plotly_chart(fig,use_container_width=True)
-    if result is not None:
-        with st.expander("이미 이동한 토사 기록 및 수지 확인"):
-            st.markdown("#### 현장에서 이미 이동한 흙 — 실제 반입·반출 기록")
-            st.caption("스캔에서는 파고 쌓은 위치와 체적만 알 수 있습니다. **외부에서 가져왔는지**는 별도 작업 기록이 있어야 식별 가능합니다.")
-            q1,q2=st.columns(2)
-            with q1:
-                import_l=st.number_input("외부 반입으로 기록한 흙(L, 모형 기준)",min_value=0.0,
-                                         value=0.0, step=0.5, format="%.2f")
-            with q2:
-                export_l=st.number_input("외부 반출로 기록한 흙(L, 모형 기준)",min_value=0.0,
-                                         value=0.0, step=0.5, format="%.2f")
-            past_cut=changed['cut_m3']*vol_factor
-            past_fill=changed['fill_m3']*vol_factor
-            logged_import=import_l/1000*vol_factor
-            logged_export=export_l/1000*vol_factor
-            balance=material_balance(past_cut,past_fill,logged_import,logged_export,yield_ratio)
-            estimated_done=(past_cut*excavation+past_fill*placement+
-                            max(0.,balance['internal_placement_compacted_m3'])*internal_haul+
-                            logged_import*import_fill+logged_export*export_cut)
-            q3,q4=st.columns(2)
-            q3.metric("이동 기록에 따른 추정 작업비",f"{estimated_done:,.0f} 원")
-            q4.metric("미확인 토사 잔량(원지반 환산)",f"{balance['remaining_bank_m3']:.4f} m³")
-            if balance['inconsistent_import']:
-                st.error("반입 기록량이 실제 성토 변화량보다 큽니다. 반입 후 현장 적치/반출 등 추가 이동 기록을 확인하세요.")
-            if balance['material_deficit']:
-                st.warning("실측 성토량을 설명할 현장 굴착토가 부족합니다. 외부 반입 기록, 체적환산계수, 스캔 오차를 확인하세요.")
-            st.caption("미확인 잔량이 +이면 현장 내 적치 또는 측정 범위 밖 반출 가능성이 있습니다. 이는 질량 보존 검증을 대체하지 않습니다.")
-    st.divider()
-    st.markdown("#### 구역별 운반 계획 (A·B·C)")
-    st.caption("상자 또는 구역별로 검증한 순 잔여량을 직접 입력합니다. +는 남는 흙, −는 부족한 흙입니다. 스캔에서 구역을 자동 분리하지 않습니다.")
-    abc_demo=st.checkbox("가상 시연값 사용",value=demo,key=f"abc_example_{demo}")
-    abc_unit=st.radio("운반량 입력 단위",["L", "m³"],horizontal=True,key="abc_unit")
-    multiplier=1000.0 if abc_unit=="m³" else 1.0
-    defaults=(1.8,-2.7,0.9) if abc_demo else (0.0,0.0,0.0)
-    if abc_demo:
-        st.caption("가상 시연값을 표시 중입니다. 실제 측정값이 아닙니다. m³ 시연값은 모형과 별개의 현장 시나리오입니다.")
-    cols=st.columns(3)
-    nets={name: col.number_input(f"{name} 구역 잔여량 ({abc_unit})",value=float(default),step=0.1,format="%.3f",key=f"simple_{name}_{abc_unit}_{abc_demo}") for name,col,default in zip("ABC",cols,defaults)}
-    cols=st.columns(3)
-    dist={pair:col.number_input(f"{pair[0]} ↔ {pair[1]} 이동거리 (m)",min_value=0.0,value=1.0 if abc_demo else 0.0,step=0.1,key=f"simple_{pair}_{abc_demo}") for pair,col in zip(("AB","AC","BC"),cols)}
-    price=st.number_input(f"가정 운반 단가 (원/{abc_unit}·m)",min_value=0.0,value=0.0,step=10.0,key=f"simple_price_{abc_unit}")
-    st.caption("같은 체적 상태, 전량 재사용 가능 및 체적 환산 1:1을 가정합니다. 거리 입력값은 통행 가능한 실제 이동거리여야 합니다.")
-    if any(x>0 for x in nets.values()) and any(x<0 for x in nets.values()) and any(dist[''.join(sorted((s,t)))]<=0 for s in nets for t in nets if nets[s]>0 and nets[t]<0):
-        st.warning("남는 구역과 부족한 구역 사이 이동거리를 0보다 크게 입력하세요.")
-    else:
+    st.markdown("#### ③ 운반 계획 및 예상 비용")
+    def won(v):return f"{v:,.0f}원" if v is not None else "경비 미확정"
+    if not scan_mode:
         try:
-            planner=plan_box_transfers({k:v*multiplier for k,v in nets.items()},dist,price/multiplier)
-        except ValueError as exc:
-            st.error(f"운반 배분 실패: {exc}")
+            plan=calculate_plan(zones,dist,C=yield_ratio,eligible_pct=eligible_pct,d_buy=d_buy,d_dump=d_dump,kw_internal=kw,kw_external=kw_ext,excavation=excavation,placement=placement,purchase=purchase,disposal=disposal,export_surplus=export_surplus,cost_ready=cost_ready)
+        except ValueError as exc:st.error(str(exc))
         else:
             a,b,c=st.columns(3)
-            a.metric("내부 운반량",f"{planner['transported_l']/multiplier:,.3f} {abc_unit}")
-            b.metric("남은 부족량",f"{planner['unmet_l']/multiplier:,.3f} {abc_unit}")
-            c.metric("남는 잔량",f"{planner['unused_l']/multiplier:,.3f} {abc_unit}")
-            if planner['routes']:
-                st.markdown("**추천 운반 경로 · 구역 간 배분**")
-                for r in planner['routes']:
-                    st.markdown(f"**{r['출발']} → {r['도착']}**　{r['운반량(L)']/multiplier:,.3f} {abc_unit}　·　{r['거리(m)']:,.2f} m")
-                if price>0:
-                    st.metric("예상 운반비 (가정)",f"{planner['cost_krw']:,.0f} 원")
-                else:
-                    st.caption("운반 단가가 미입력(0)이므로 비용은 표시하지 않습니다.")
+            a.metric("현장 내부 구역 간 운반",f"{plan['internal']:.2f} m³",f"{plan['internal']*density:.2f} t",delta_color="off")
+            b.metric("외부 반입",f"{plan['imports']:.2f} m³",f"{plan['imports']*density:.2f} t",delta_color="off")
+            c.metric("외부 반출" if export_surplus else "현장 잔여 적치",f"{plan['exports']+plan['stockpile']:.2f} m³",f"{(plan['exports']+plan['stockpile'])*density:.2f} t",delta_color="off")
+            st.caption(f"모두 원지반 환산량. 동일 구역 내 재사용 {plan['local']:.2f}m³는 추가 덤프트럭 운반 없음으로 가정. 절토 {plan['cut']:.2f}m³ / 다짐 성토 {plan['fill']:.2f}m³.")
+            a,b=st.columns(2); a.metric("전체 적재 운행 횟수(추정)",f"{plan['trips']}회"); b.metric("직접 작업비 일부 합계",won(plan['total']))
+            if plan['rows']:
+                table=pd.DataFrame(plan['rows'])
+                for r in plan['rows']:
+                    st.markdown(f"**{r['구분']} | {r['출발']} → {r['도착']}**　{r['원지반 환산(m³)']:.2f}m³ · {r['중량(t)']:.2f}t · {r['편도거리(m)']:,.0f}m · {r['적재 운행(회)']}회")
                 with st.expander("구역별 운반 상세 및 CSV 저장"):
-                    table=pd.DataFrame(planner['routes'])
-                    table['운반량(L)']/=multiplier
-                    table['운반량×거리(L·m)']/=multiplier
-                    table=table.rename(columns={'운반량(L)':f'운반량({abc_unit})','운반량×거리(L·m)':f'운반량×거리({abc_unit}·m)'})
-                    st.dataframe(table,use_container_width=True,hide_index=True)
-                    st.download_button("운반 계획 CSV 저장",data=table.to_csv(index=False).encode('utf-8-sig'),file_name='earthloop_transport.csv',mime='text/csv')
-                    st.caption(f"물량×거리 합계: {planner['weighted_distance_l_m']/multiplier:,.3f} {abc_unit}·m")
-            else:
-                st.caption("현재 입력값으로는 구역 사이에 옮길 흙이 없습니다.")
-            if planner['unmet_l']>1e-8:
-                st.warning("부족량은 별도 반입 또는 계획고 조정 검토가 필요합니다.")
-            if planner['unused_l']>1e-8:
-                st.info("남는 토사는 임시 적치 또는 반출 계획이 필요합니다.")
-            if abc_unit=="m³" and planner['routes']:
-                with st.expander("차량 운반 횟수 (선택)"):
-                    cap=st.number_input("차량 1회 실제 적재 가능 체적 (m³)",min_value=0.1,value=5.0,step=0.5)
-                    loose=st.number_input("입력 체적 1m³당 운반 상태 체적 (m³)",min_value=0.1,value=1.0,step=0.05,format="%.2f")
-                    trips=sum(math.ceil(r['운반량(L)']/1000.0*loose/cap-1e-12) for r in planner['routes'])
-                    st.metric("구역 간 적재 운행 횟수 (추정)",f"{trips}회")
-                    st.caption("각 구역 간 운반량을 운반 상태 체적으로 환산한 후 적재량으로 나누어 올림한 합계입니다. 적재중량·밀도·통행 및 차량 조건은 별도 검토해야 합니다.")
-    st.caption("구역별 계산은 물량×거리 합계를 최소화하는 교육용 배분입니다. 도로망 경로 탐색·실제 비용 최적화·AI 학습 기능은 아닙니다.")
+                    st.dataframe(table.round(2),hide_index=True,use_container_width=True)
+                    st.download_button("운반 계획 CSV 저장",table.to_csv(index=False).encode('utf-8-sig'),"earthloop_site_plan.csv","text/csv")
+            a,b=st.columns(2);a.metric("절토·성토 작업비",won(plan['fixed']));b.metric("운반·상차·구입·처리비",won(plan['haul_total']))
+            if plan['baseline'] is not None:
+                a,b,c=st.columns(3);a.metric("전량 외부 처리",won(plan['baseline']));b.metric("내부 재사용 우선",won(plan['total']));c.metric("예상 비용 차이",won(plan['baseline']-plan['total']))
+            if not export_surplus:st.warning("현장 적치 장소까지의 이동·적치 비용은 계산에서 제외합니다.")
+            st.download_button("계획 및 산정 근거 JSON 저장",json.dumps(dict(conditions=cost_meta,zone_quantities=zones,zone_distances_m=dist,plan=plan),ensure_ascii=False,indent=2).encode('utf-8'),"earthloop_site_plan.json","application/json")
+    elif result is None or cost is None:
+        st.info("01에서 최초·현재·목표 지형을 입력하세요. 목표 지형이 없으면 앞으로의 운반량을 계산할 수 없습니다.")
+    else:
+        st.caption("가상 축척 환산값 · 실제 현장 수량 아님" if scale>1 or demo else "스캔 체적 기반 · 실측 검증 전")
+        quantities=[cost['reused_fill_m3']/yield_ratio,cost['imported_fill_m3']/yield_ratio,cost['exported_bank_m3']]
+        for col,label,v in zip(st.columns(3),["현장 재사용","외부 반입","외부 반출"],quantities):col.metric(label,f"{v:.3f} m³",f"{v*density:.3f} t",delta_color="off")
+        trips=sum(math.ceil(v/h['bank_per_trip']-1e-12) for v,h in zip(quantities,[h_in,h_buy,h_dump]) if v>1e-9 and (h is not h_in or d_in>0))
+        st.caption("모두 원지반 환산량. 내부 거리가 0이면 추가 차량 운반을 하지 않는 것으로 가정합니다.")
+        a,b=st.columns(2);a.metric("전체 적재 운행(추정)",f"{trips}회");b.metric("절토·성토 작업비",won(cost['fixed_work_krw']))
+        if cost_ready:
+            a,b,c=st.columns(3);a.metric("전량 외부 처리",won(cost['no_reuse_krw']));b.metric("내부 재사용 우선",won(cost['reuse_krw']));c.metric("예상 비용 차이",won(cost['estimated_avoidance_krw']))
+    with st.expander("계산 기준 및 적용 범위"):
+        st.write("2026년 하반기 표준시장단가 토목 18·33쪽(흙깎기·흙쌓기), 2026년 표준품셈 공통 8~9·167·179~181쪽(토량변화율·기계경비·덤프트럭).")
+        st.write("1회 원지반 적재량 = min(적재중량/원지반 밀도, 적재함 용적/L) × 실제 적재율. Q = 60 × 1회 원지반 적재량 × 작업효율 E / 왕복 싸이클시간(분). 품셈 E 기본값 0.9, 체적환산계수 f=1/L(원지반 기준). 운반비 = 덤프트럭 시간당 경비/Q + 상차 장비 시간당 경비 × 상차시간/(60 × 1회 원지반 적재량).")
+        st.write("표준시장단가 흙운반은 총 운반량 10,000m³ 이상 공사 적용 기준이므로 본 시제품은 표준품셈 작업능력 기반으로 추정합니다. 상차시간·경비·밀도·도로 등은 현장 확인 필요. 흙깎기에 포함된 집토·소운반은 중복 계상하지 않아야 합니다.")
+        st.write("구역 간 원지반 환산 토량×편도거리 최소화(비용 자체 최소화 아님). 운반 횟수는 경로별 올림, 비용은 평균 작업능력 기반입니다. 부가세·간접비·장비 반입·최소 임대시간·상차 장비 대기비 등 제외. 단일 토질, 단일 차량 종류 가정.")
+    if result is not None:
+        with st.expander("별도 기록: 이미 이동한 토사 수지 확인"):
+            st.caption("앞으로의 계획과 구분되는 최초→현재 스캔 기록입니다. 외부 반입·반출 여부는 스캔만으로 식별할 수 없습니다. 입력은 모형/스캔 원래 체적(m³) 기준입니다.")
+            a,b=st.columns(2)
+            logged_import=a.number_input("기록한 외부 반입(다짐m³)",min_value=0.,value=0.,step=.001,format="%.4f")
+            logged_export=b.number_input("기록한 외부 반출(원지반m³)",min_value=0.,value=0.,step=.001,format="%.4f")
+            balance=material_balance(changed['cut_m3'],changed['fill_m3'],logged_import,logged_export,yield_ratio)
+            st.metric("미확인 잔량(원지반 환산)",f"{balance['remaining_bank_m3']:.4f} m³")
+            if balance['material_deficit']:st.warning("반입 기록, 토량변화율 또는 스캔 오차를 확인하세요.")
+            if balance['inconsistent_import']:st.warning("반입 기록이 성토 변화량보다 큽니다. 적치 등 추가 기록을 확인하세요.")
+            st.caption("잔량이 양수이면 적치 또는 측정 범위 밖 이동 가능성이 있습니다. 과거 비용은 미래 거리로 추정하지 않습니다.")
 
 st.divider()
-st.caption("MCJ EarthLoop · 간소화 UI · 교육용 시제품 | 업로드 파일은 실행 서버에서 분석됩니다. 선택적 AI 설명 기능 사용 시 요약 수치가 API 제공자로 전송됩니다.")
+st.caption("MCJ EarthLoop · 2026 공사비 기준 참조 · 교육용 시제품 | 업로드 파일은 실행 서버에서 분석됩니다. 선택적 AI 설명 기능 사용 시 요약 수치가 API 제공자로 전송됩니다.")
