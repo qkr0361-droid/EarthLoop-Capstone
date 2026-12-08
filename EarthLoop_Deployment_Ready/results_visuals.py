@@ -16,6 +16,17 @@ LINK_COLORS = {
 }
 
 
+
+def external_distance_requirements(cut, fill_compacted, C, eligible_pct, export_surplus=True):
+    """UI-only availability, in bank-equivalent m³. Same maximum reuse
+    assumption as the existing allocation and scan cost calculations.
+    No distance, price or transport calculation is changed here.
+    """
+    demand = fill_compacted / C
+    reused = min(cut * eligible_pct / 100., demand)
+    return demand - reused > EPS, bool(export_surplus and cut - reused > EPS)
+
+
 def cost_summary(baseline, current):
     """Return difference and signed rate only when comparable and defined."""
     if baseline is None or current is None:

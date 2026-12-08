@@ -22,7 +22,7 @@ from engine import (
 
 from standard_cost import CUT, FILL, SOIL, ROAD, haul
 from integrated_plan import calculate_plan
-from results_visuals import cost_summary, cost_figure, soil_breakdown, soil_figure, zone_flows, scan_flows, flow_figure
+from results_visuals import cost_summary, cost_figure, soil_breakdown, soil_figure, zone_flows, scan_flows, flow_figure, external_distance_requirements
 
 HERE = Path(__file__).resolve().parent
 st.set_page_config(page_title="MCJ EarthLoop", layout="wide")
@@ -30,6 +30,8 @@ st.markdown("""
 <style>
 .block-container {padding-top: 2.2rem; max-width: 1040px; padding-bottom: 2rem;}
 h1,h2,h3 {letter-spacing: -.035em;}
+.st-key-el_set_d_buy__auto:has(input:disabled) [data-testid="stWidgetLabel"],
+.st-key-el_set_d_dump__auto:has(input:disabled) [data-testid="stWidgetLabel"] {opacity: .55;}
 div[data-testid="stMetric"] {padding: 12px 14px; border: 1px solid #8b96a333; border-radius: 9px;}
 [data-testid="stMetricValue"] {font-weight: 650; font-size: clamp(1.25rem, 3vw, 1.85rem);}
 [data-testid="stMetricLabel"] {font-size: .86rem;}
@@ -130,7 +132,7 @@ def show_cost_chart(baseline,current,*,stockpile=False):
     else:st.caption("비용 절감률 = (전량 외부 처리 비용 − 내부 재사용 우선 비용) ÷ 전량 외부 처리 비용 × 100. 음수이면 비용 증가율로 표시합니다.")
 
 
-def analyze_scans():
+def analyze_scan_geometry():
     try:
         raw = {
             "before": st_file_or_demo(before_file, "01_before.csv"),
@@ -196,15 +198,22 @@ def analyze_scans():
         st.info("먼저 예제 모드에서 정상 작동을 확인하고, 실제 파일은 흙 상부만 잘라서 GLB/OBJ/PLY/CSV로 내보내 주세요.")
         return None
 
+    vol_factor = float(scale)**3
+    return (bounds, overlap, coverage, shared_coverage, shared, before, after, design, verified, changed, remaining, at_verified, vol_factor)
+
+
+def attach_scan_costs(geometry):
+    if geometry is None:
+        return None
+    remaining, at_verified, vol_factor = geometry[-3:]
     rates = Rates(float(excavation), float(placement), float(internal_haul),
                   float(import_fill), float(export_cut), float(eligible_pct), float(yield_ratio))
-    vol_factor = float(scale)**3
     cost = compare_costs(remaining["cut_m3"]*vol_factor,
                          remaining["fill_m3"]*vol_factor, rates) if remaining is not None else None
     cost_verified = compare_costs(at_verified["cut_m3"]*vol_factor,
                                  at_verified["fill_m3"]*vol_factor, rates) if at_verified is not None else None
 
-    return (bounds, overlap, coverage, shared_coverage, shared, before, after, design, verified, changed, remaining, at_verified, vol_factor, cost, cost_verified)
+    return (*geometry, cost, cost_verified)
 
 st.title("MCJ EarthLoop")
 st.caption("명지전문대 토목공학과 캡스톤 · 토공량 분석 및 운반 계획")
@@ -263,6 +272,11 @@ with view_input:
     else:
         st.info("최초·현재 지형 파일을 넣으면 토공량이 계산됩니다. 운반 계획의 수동 입력은 파일 없이도 사용할 수 있습니다.")
 
+# Resolve geometry before rendering the distance widgets. Cost calculation still
+# runs after all conditions are entered, using the same geometry and formulas.
+with view_input:
+    scan_geometry = analyze_scan_geometry() if ready else None
+
 with view_transport:
     st.subheader("토사 운반 계획 및 비용 산정")
     st.caption("굴착기·로더 상차 → 덤프트럭 기계 운반 | 현장 내부 재사용 우선 → 부족토 반입 / 잔여토 반출")
@@ -282,11 +296,11 @@ with view_transport:
     st.button("기준값으로 초기화",on_click=reset_conditions,key="el_reset",help="현재 선택한 공종·토질·차종·도로 기준의 숫자 기본값으로 복구합니다. 입력한 수량·거리는 유지합니다.")
     st.caption("자동 적용에서는 공종 단가·토량변화율·차량 정격·주행속도·품셈 시간/효율을 불러옵니다. 밀도·재사용률·장비 경비·수량·거리 등 현장별 입력은 두 모드 모두 수정할 수 있습니다. 직접 설정에서는 모든 계산 입력값을 수정할 수 있습니다. 선택 조건을 바꾸면 해당 기준값을 다시 불러옵니다.")
     audit=[]
-    def field(box,name,ident,default,*,source="시연용 가정값 / 현장 확인 필요",locked=False,context="",lo=0.,hi=1e9,step=1.,fmt="%.2f"):
+    def field(box,name,ident,default,*,source="시연용 가정값 / 현장 확인 필요",locked=False,context="",lo=0.,hi=1e9,step=1.,fmt="%.2f",inactive=False):
         default=float(default)
         editable=custom or not locked
         key=f"el_set_{ident}_{context}_{'custom' if custom and locked else 'auto'}"
-        value=box.number_input(name,min_value=float(lo),max_value=float(hi),value=default,step=float(step),format=fmt,key=key,disabled=not editable)
+        value=box.number_input(name,min_value=float(lo),max_value=float(hi),value=default,step=float(step),format=fmt,key=key,disabled=not editable or inactive)
         value=float(value) if editable else default
         changed=not math.isclose(value,default,rel_tol=1e-10,abs_tol=1e-10)
         audit.append(dict(항목=name,기준값=default,적용값=value,출처="사용자 입력값" if changed else source,기준_출처=source,변경=changed))
@@ -378,11 +392,29 @@ with view_transport:
         st.caption("현장 내부 편도거리 (실제 통행 가능한 거리)")
         dist={pair:field(col,f"{pair[0]} ↔ {pair[1]} (m)",f"dist_{pair}",val,lo=.01,hi=1e6,step=10.) for pair,col,val in zip(('AB','AC','BC'),st.columns(3),(200.,500.,300.))}
         d_in=0.
-    a,b=st.columns(2)
-    d_buy=field(a,"외부 토취장 편도(km)","d_buy",2.,lo=.01,hi=1000.,step=.1)
-    d_dump=field(b,"외부 사토장 편도(km)","d_dump",1.5,lo=.01,hi=1000.,step=.1)
     export_surplus=True if scan_mode else st.radio("남는 토사 처리",["외부 사토장 반출","현장 임시 적치(이동·적치비 별도)"],horizontal=True)=="외부 사토장 반출"
-    st.caption("거리 기본값은 가상 조건이며 각 구역에서 외부 토취장·사토장까지 같은 거리로 가정합니다. 반입·반출토도 같은 밀도·환산계수로 가정합니다. 반입·반출이 없으면 거리를 0으로 바꿀 필요가 없습니다. 해당 운반량이 0이면 운반비와 이동 화살표도 발생하지 않습니다.")
+    # A disabled input retains its last value (including a non-default distance).
+    # That value remains available for the all-external comparison, never creates
+    # an actual route, and is editable again as soon as a route is needed.
+    if scan_mode:
+        remaining_geometry=scan_geometry[-3] if scan_geometry is not None else None
+        if remaining_geometry is None:
+            need_buy,need_dump=False,False
+            quantities_known=False
+        else:
+            factor=scan_geometry[-1]
+            need_buy,need_dump=external_distance_requirements(remaining_geometry['cut_m3']*factor,remaining_geometry['fill_m3']*factor,yield_ratio,eligible_pct,True)
+            quantities_known=True
+    else:
+        need_buy,need_dump=external_distance_requirements(sum(c for c,f in zones.values()),sum(f for c,f in zones.values()),yield_ratio,eligible_pct,export_surplus)
+        quantities_known=True
+    a,b=st.columns(2)
+    d_buy=field(a,"외부 토취장 편도(km)","d_buy",2.,lo=.01,hi=1000.,step=.1,inactive=not need_buy)
+    d_dump=field(b,"외부 사토장 편도(km)","d_dump",1.5,lo=.01,hi=1000.,step=.1,inactive=not need_dump)
+    a.caption("목표 지형 수량 확인 필요" if not quantities_known else "외부 반입 필요 · 거리 입력 가능" if need_buy else "외부 반입 불필요 · 입력 비활성화")
+    b.caption("목표 지형 수량 확인 필요" if not quantities_known else "현장 임시 적치 선택 · 입력 비활성화" if not export_surplus else "외부 반출 필요 · 거리 입력 가능" if need_dump else "외부 반출 불필요 · 입력 비활성화")
+    st.caption("거리 기본값은 가상 조건이며 각 구역에서 외부 토취장·사토장까지 같은 거리로 가정합니다. 반입·반출토도 같은 밀도·환산계수로 가정합니다. 운반량이 0인 경로는 비용과 흐름도에서 제외합니다. 비활성화된 거리는 삭제하지 않으며 전량 외부 처리 비교의 기준 거리로 사용합니다.")
+    if scan_mode:st.caption("3D 목표 지형 계획은 기존과 같이 잔여토 외부 반출 방식입니다. 임시 적치는 A·B·C 현장 계획에서 선택할 수 있습니다.")
     if not example:
         signature=hashlib.sha256(json.dumps([audit,cut_choice,fill_choice,soil,truck_choice,road,ext_road,loader_type,plan_mode,export_surplus,setting_mode],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
         confirmed=st.checkbox("실제 현장 조건 및 경비를 확인했습니다 (0원 구입·처리비 포함)",value=False,key=f"el_confirm_{signature}")
@@ -407,8 +439,7 @@ def fmt_volume(v, factor=1.0):
         return f"{v*1000:,.2f} L"
     return f"{v:,.4f} m³" if abs(v)<1 else f"{v:,.2f} m³"
 
-with view_input:
-    result = analyze_scans() if ready else None
+result = attach_scan_costs(scan_geometry)
 
 if result is not None:
     (bounds, overlap, coverage, shared_coverage, shared, before, after, design, verified, changed, remaining, at_verified, vol_factor, cost, cost_verified) = result
